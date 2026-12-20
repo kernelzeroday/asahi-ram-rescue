@@ -34,9 +34,11 @@ partition that will be encrypted.
 It refuses to run if `/` is already on device-mapper (already encrypted), if
 `/` isn't btrfs, or if `/boot` isn't a separate partition.
 
-Inside the rescue, `/start.sh` finds the partitions by UUID, not by kernel
-name. The image is tied to the machine it was built on, so don't copy it to
-another Mac.
+Inside the rescue, `/start.sh` finds `/boot` by UUID and the root partition
+by PARTUUID (its GPT partition GUID), not by kernel name. The root is
+looked up by PARTUUID because the btrfs filesystem UUID disappears once
+the LUKS header is written, while the PARTUUID is unchanged. The image
+is tied to the machine it was built on, so don't copy it to another Mac.
 
 AsahiLocker is vendored in `vendor/AsahiLocker`, with the RAM-rescue patch
 already applied (see [`vendor/README.md`](vendor/README.md)). To use another
@@ -76,11 +78,15 @@ sudo rm /boot/initramfs-ram-rescue.img
 ## Kernel command line
 
 ```
-root=UUID=<btrfs> rootflags=subvol=root ro rd.break=pre-mount
+root=UUID=<boot> ro rd.break=pre-mount rd.luks=0
 SYSTEMD_SULOGIN_FORCE=1 rd.shell rd.timeout=60 systemd.show_status=1 console=tty0
 ```
 
 - `root=` is required. Without it dracut stops with "Empty root= argument".
+  It points at `/boot`, not at the encrypted root: `/boot` is present in
+  every state, so the rescue still reaches its prompt if encryption was
+  interrupted. `rd.luks=0` stops the initrd trying to unlock the root
+  itself, and `rd.break=pre-mount` stops before anything is mounted.
 - `SYSTEMD_SULOGIN_FORCE=1` opens the shell even though Fedora locks root.
 - `rd.timeout=60` sends a hang to the shell after 60 s, instead of waiting
   forever.

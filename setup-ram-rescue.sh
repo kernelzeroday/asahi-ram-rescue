@@ -33,7 +33,12 @@ esac
 [ "$ROOT_DEV" != "$BOOT_DEV" ] || die "/ and /boot are the same device"
 ROOT_UUID="$(blkid -s UUID -o value "$ROOT_DEV")"
 BOOT_UUID="$(blkid -s UUID -o value "$BOOT_DEV")"
-[ -n "$ROOT_UUID" ] && [ -n "$BOOT_UUID" ] || die "could not read UUIDs (root=$ROOT_UUID boot=$BOOT_UUID)"
+# PARTUUID (GPT partition GUID) is stable before, during and after
+# reencrypt, unlike the btrfs UUID, which disappears once the LUKS
+# header is written. Fail here, before building or touching GRUB, if
+# the partition has no PARTUUID.
+ROOT_PARTUUID="$(blkid -s PARTUUID -o value "$ROOT_DEV")"
+[ -n "$ROOT_UUID" ] && [ -n "$BOOT_UUID" ] && [ -n "$ROOT_PARTUUID" ] || die "could not read UUIDs (root=$ROOT_UUID boot=$BOOT_UUID partuuid=$ROOT_PARTUUID)"
 # subvol=/root or subvol=root -> root
 ROOT_SUBVOL="$(findmnt -no OPTIONS / | tr ',' '\n' | sed -n 's/^subvol=\/\{0,1\}//p' | head -1)"
 [ -n "$ROOT_SUBVOL" ] || die "could not find the btrfs subvol mounted at /"
@@ -62,7 +67,7 @@ for t in $REQ; do command -v "$t" >/dev/null 2>&1 || MISSING_TOOLS="$MISSING_TOO
 
 echo "Detected:"
 echo "  disk   : $DISK  ($(tr -d '\0' < /proc/device-tree/model 2>/dev/null || echo unknown model))"
-echo "  root   : $ROOT_DEV  UUID=$ROOT_UUID  subvol=$ROOT_SUBVOL  (will be encrypted)"
+echo "  root   : $ROOT_DEV  UUID=$ROOT_UUID  PARTUUID=$ROOT_PARTUUID  subvol=$ROOT_SUBVOL  (will be encrypted)"
 echo "  /boot  : $BOOT_DEV  UUID=$BOOT_UUID"
 echo "  kernel : $KVER"
 echo "  source : $SRC"
@@ -90,18 +95,25 @@ cat > "$STAGING/start.sh" << EOF
 #!/bin/bash
 # Detected by setup-ram-rescue.sh on the host:
 ROOT_UUID="$ROOT_UUID"
+ROOT_PARTUUID="$ROOT_PARTUUID"
 BOOT_UUID="$BOOT_UUID"
 EOF
 cat >> "$STAGING/start.sh" << 'EOF'
 # Guarded launcher for AsahiLocker inside the dracut RAM rescue.
 # An EXIT trap copies every log to /boot, whatever happens.
 
-# Resolve by UUID: kernel names (nvme0n1pN) are not assumed.
-ROOT_DEV="$(readlink -f "/dev/disk/by-uuid/$ROOT_UUID")"
+# Resolve root by PARTUUID, not by its filesystem UUID: the btrfs UUID
+# disappears once the LUKS header is written, but the GPT partition GUID
+# is the same before, during and after encryption. Kernel names
+# (nvme0n1pN) are not assumed. Fall back to the filesystem UUID.
+ROOT_DEV="$(readlink -f "/dev/disk/by-partuuid/$ROOT_PARTUUID" 2>/dev/null || true)"
+if [ ! -b "$ROOT_DEV" ]; then
+    ROOT_DEV="$(readlink -f "/dev/disk/by-uuid/$ROOT_UUID" 2>/dev/null || true)"
+fi
 BOOT_DEV="$(readlink -f "/dev/disk/by-uuid/$BOOT_UUID")"
 DISK="/dev/$(lsblk -dno PKNAME "$ROOT_DEV" 2>/dev/null | head -1)"
 if [ ! -b "$ROOT_DEV" ] || [ ! -b "$BOOT_DEV" ]; then
-    echo "ERROR: root ($ROOT_UUID) or /boot ($BOOT_UUID) not found. Is this the same machine the image was built on?" >&2
+    echo "ERROR: root (PARTUUID $ROOT_PARTUUID / UUID $ROOT_UUID) or /boot ($BOOT_UUID) not found. Is this the same machine the image was built on?" >&2
     lsblk -f >&2
     exit 1
 fi
@@ -145,8 +157,10 @@ save_all_diagnostics() {
     echo "Session completed with exit code: $rc"
 }
 
-# Trap ANY exit (clean exit, error, Ctrl+C) to guarantee logs are saved
-trap save_all_diagnostics EXIT INT TERM
+# Trap ANY exit (clean exit, error, Ctrl+C) to guarantee logs are saved.
+# INT/TERM exit first so the EXIT trap runs save_all_diagnostics once.
+trap save_all_diagnostics EXIT
+trap 'exit 130' INT TERM
 
 echo "================================================================"
 echo "    Fedora Asahi In-Place LUKS2 Encryption (RAM Rescue)        "
@@ -244,7 +258,7 @@ menuentry 'Fedora Asahi RAM Rescue (In-Place Encryption)' --class fedora --class
     insmod part_gpt
     insmod ext2
     search --no-floppy --fs-uuid --set=root ${BOOT_UUID}
-    linux /vmlinuz-${KVER} root=UUID=${ROOT_UUID} rootflags=subvol=${ROOT_SUBVOL} ro rd.break=pre-mount SYSTEMD_SULOGIN_FORCE=1 rd.shell rd.timeout=60 systemd.show_status=1 console=tty0
+    linux /vmlinuz-${KVER} root=UUID=${BOOT_UUID} ro rd.break=pre-mount rd.luks=0 SYSTEMD_SULOGIN_FORCE=1 rd.shell rd.timeout=60 systemd.show_status=1 console=tty0
     initrd /initramfs-ram-rescue.img
 }
 EOF
